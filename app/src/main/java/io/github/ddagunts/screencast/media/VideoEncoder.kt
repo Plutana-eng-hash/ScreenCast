@@ -55,7 +55,7 @@ class VideoEncoder(
                 candidateSurface = candidate.createInputSurface()
                 candidate.start()
                 codec = candidate
-                inputSurface = candidateSurface
+                inputSurface = candidateSurface!!
                 selectedName = info.name
                 break
             } catch (t: Throwable) {
