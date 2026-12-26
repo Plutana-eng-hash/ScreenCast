@@ -13,13 +13,7 @@ import io.github.ddagunts.screencast.util.logW
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 
-/**
- * Surface-input AVC encoder for the screen-capture pipeline.
- *
- * Prefer a real-time hardware encoder and explicitly configure it for interactive
- * streaming. The generic createEncoderByType() factory is allowed to select a
- * software codec on some devices, which can make 1080p capture stutter badly.
- */
+/** Surface-input AVC encoder tuned for interactive screen streaming. */
 class VideoEncoder(
     private val width: Int,
     private val height: Int,
@@ -41,20 +35,20 @@ class VideoEncoder(
 
     fun start(sink: Sink) {
         this.sink = sink
-        val candidates = encoderCandidates()
         var selectedName: String? = null
         var lastFailure: Throwable? = null
 
-        // Try compatible hardware codecs in preference order. A codec can advertise
-        // AVC support but reject a particular size/rate/profile at configure time,
-        // so keep trying rather than failing the entire cast on the first candidate.
-        for (info in candidates) {
-            val candidate = runCatching { MediaCodec.createByCodecName(info.name) }
-                .getOrElse {
-                    lastFailure = it
-                    logW("could not create AVC encoder ${info.name}: ${it.message}")
-                    continue
-                }
+        // Prefer a hardware AVC encoder that advertises this exact size/rate.
+        // Try alternatives because some vendor codecs reject otherwise valid
+        // advertised combinations during configure().
+        for (info in encoderCandidates()) {
+            val candidate = try {
+                MediaCodec.createByCodecName(info.name)
+            } catch (t: Throwable) {
+                lastFailure = t
+                logW("could not create AVC encoder ${info.name}: ${t.message}")
+                continue
+            }
             try {
                 candidate.configure(buildFormat(info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 candidate.start()
@@ -70,8 +64,8 @@ class VideoEncoder(
         }
 
         if (selectedName == null) {
-            // Last-resort platform selection preserves compatibility with unusual
-            // vendor codecs that are not fully described by MediaCodecList.
+            // Preserve compatibility with vendor codecs that are missing or
+            // incomplete in MediaCodecList's regular-codec enumeration.
             val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             try {
                 fallback.configure(buildFormat(null), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -96,16 +90,16 @@ class VideoEncoder(
 
     private fun encoderCandidates(): List<MediaCodecInfo> {
         val all = runCatching {
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                .filter { info ->
-                    if (!info.isEncoder || info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) {
-                        return@filter false
-                    }
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+                if (!info.isEncoder || info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) {
+                    false
+                } else {
                     runCatching {
-                        val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                        caps.videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble())
+                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                            .videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble())
                     }.getOrDefault(false)
                 }
+            }
         }.getOrElse {
             logW("AVC codec enumeration failed: ${it.message}")
             emptyList()
@@ -113,7 +107,10 @@ class VideoEncoder(
 
         return all.sortedWith(
             compareByDescending<MediaCodecInfo> { hardwareAccelerated(it) }
-                .thenByDescending { it.name.contains("qcom", true) || it.name.contains("exynos", true) || it.name.contains("mtk", true) }
+                .thenByDescending {
+                    it.name.contains("qcom", true) || it.name.contains("exynos", true) ||
+                        it.name.contains("mtk", true)
+                }
         )
     }
 
@@ -130,8 +127,8 @@ class VideoEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate.coerceAtLeast(500_000))
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSec.coerceAtLeast(1))
-            // Baseline AVC is the most widely interoperable profile for Chromecast
-            // Default Media Receiver and avoids B-frame reordering latency.
+            // Baseline AVC maximizes compatibility with Chromecast receivers and
+            // avoids B-frame reordering in the live screen-sharing path.
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             setInteger(MediaFormat.KEY_LEVEL, when {
                 width * height >= 1920 * 1080 -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
@@ -140,15 +137,13 @@ class VideoEncoder(
             })
             if (Build.VERSION.SDK_INT >= 23) setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= 29) {
-                // Screen sharing is real-time: don't let the encoder introduce
-                // frame reordering or encode faster than the requested cadence.
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             }
-            // CBR prevents bitrate spikes from overwhelming a Wi-Fi link. Only
-            // request it when the selected implementation explicitly supports it.
             val encoderCaps = info?.let {
-                runCatching { it.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).encoderCapabilities }.getOrNull()
+                runCatching {
+                    it.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).encoderCapabilities
+                }.getOrNull()
             }
             if (encoderCaps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -166,8 +161,6 @@ class VideoEncoder(
         runCatching { inputSurface.release() }
     }
 
-    // HLS segments are cut only at IDR boundaries. Request sync frames on a
-    // predictable cadence because vendor encoders may treat the interval as a hint.
     private fun syncFrameLoop() {
         val intervalMs = keyframeIntervalSec.coerceAtLeast(1) * 1000L
         while (running) {
@@ -219,7 +212,7 @@ class VideoEncoder(
                                     logI("encoder produced $framesOut frames (last key=$key pts=${info.presentationTimeUs})")
                                 }
                             } else {
-                                logW("unrecognized AVC output framing at frame=$framesOut; dropping malformed access unit")
+                                logW("unrecognized AVC output framing at frame=$framesOut")
                             }
                         }
                     } finally {
