@@ -49,15 +49,19 @@ class VideoEncoder(
                 logW("could not create AVC encoder ${info.name}: ${t.message}")
                 continue
             }
+            var candidateSurface: Surface? = null
             try {
                 candidate.configure(buildFormat(info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                candidateSurface = candidate.createInputSurface()
                 candidate.start()
                 codec = candidate
+                inputSurface = candidateSurface
                 selectedName = info.name
                 break
             } catch (t: Throwable) {
                 lastFailure = t
                 logW("AVC encoder ${info.name} rejected ${width}x${height}@${fps}: ${t.message}")
+                runCatching { candidateSurface?.release() }
                 runCatching { candidate.stop() }
                 runCatching { candidate.release() }
             }
@@ -69,10 +73,12 @@ class VideoEncoder(
             val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             try {
                 fallback.configure(buildFormat(null), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = fallback.createInputSurface()
                 fallback.start()
                 codec = fallback
                 selectedName = fallback.name
             } catch (t: Throwable) {
+                runCatching { inputSurface.release() }
                 runCatching { fallback.release() }
                 throw IllegalStateException(
                     "No AVC encoder could start for ${width}x${height}@${fps}; last candidate failed: ${lastFailure?.message}",
@@ -81,7 +87,6 @@ class VideoEncoder(
             }
         }
 
-        inputSurface = codec.createInputSurface()
         running = true
         drainThread = thread(name = "video-encoder-drain", isDaemon = true) { drain() }
         syncThread = thread(name = "video-encoder-sync", isDaemon = true) { syncFrameLoop() }
